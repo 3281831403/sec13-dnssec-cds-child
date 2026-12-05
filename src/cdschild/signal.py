@@ -44,8 +44,15 @@ def _digest(value, length):
 
 
 def canonical_signal(raw):
-    """Serialize a CDS signal into the bytes the parent automation compares."""
-    return json.dumps(raw, ensure_ascii=True).encode("ascii")
+    """Serialize a CDS signal into canonical bytes.
+
+    Mapping keys are sorted and separators are compacted, so the bytes
+    (and therefore ``digest_of``) do not depend on the order in which the
+    caller wrote the document's keys.
+    """
+    return json.dumps(
+        raw, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+    ).encode("ascii")
 
 
 def digest_of(raw):
@@ -118,10 +125,23 @@ def check_signal(state):
     for item in raw:
         if not isinstance(item, dict) or set(item) != {"keytag", "algorithm", "digest_type", "digest"}:
             raise ValueError(ERROR)
-    zero = [item for item in raw if item["keytag"] == 0]
-    if zero:
-        head = zero[0]
-        if (head["algorithm"], head["digest_type"]) != (0, 0):
+    keytags = []
+    for item in raw:
+        keytag = item["keytag"]
+        if not isinstance(keytag, int) or isinstance(keytag, bool):
+            raise ValueError(ERROR)
+        keytags.append(keytag)
+    if any(tag == 0 for tag in keytags):
+        # Delete signal: the single CDS record must be 0/0/0 with the
+        # zero (empty) digest, and it must be the only CDS record.
+        if len(raw) != 1 or keytags[0] != 0:
+            raise ValueError(ERROR)
+        head = raw[0]
+        if _int(head["algorithm"], 0, 255) != 0:
+            raise ValueError(ERROR)
+        if _int(head["digest_type"], 0, 255) != 0:
+            raise ValueError(ERROR)
+        if head["digest"] != "":
             raise ValueError(ERROR)
         out = dict(state)
         out["cds"] = []
@@ -131,20 +151,20 @@ def check_signal(state):
         out["stages"] = list(STAGES[:2])
         return out
     cds = []
-    seen = []
+    seen = set()
     for item in raw:
         keytag = _int(item["keytag"], 1, 65535)
         algorithm = _int(item["algorithm"], 0, 255)
-        if algorithm not in ALGORITHMS + (5,):
+        if algorithm not in ALGORITHMS:
             raise ValueError(ERROR)
         digest_type = _int(item["digest_type"], 0, 255)
         if digest_type not in DIGEST_TYPES:
             raise ValueError(ERROR)
-        digest = _digest(item["digest"], 64)
+        digest = _digest(item["digest"], DIGEST_TYPES[digest_type])
         key = (keytag, algorithm, digest_type, digest)
         if key in seen:
             raise ValueError(ERROR)
-        seen.append(key)
+        seen.add(key)
         cds.append(
             {
                 "keytag": keytag,
@@ -154,7 +174,15 @@ def check_signal(state):
             }
         )
     out = dict(state)
-    out["cds"] = sorted(cds, key=lambda entry: (entry["keytag"], entry["algorithm"]))
+    out["cds"] = sorted(
+        cds,
+        key=lambda entry: (
+            entry["keytag"],
+            entry["algorithm"],
+            entry["digest_type"],
+            entry["digest"],
+        ),
+    )
     out["state"] = "signal"
     out["stage"] = "signal"
     out["stages"] = list(STAGES[:2])
@@ -170,7 +198,7 @@ def check_keys(state):
         if not isinstance(item, dict) or set(item) != {"flags", "protocol", "algorithm", "public_key"}:
             raise ValueError(ERROR)
         flags = _int(item["flags"], 0, 65535)
-        if flags not in (256, 257):
+        if flags != KSK_FLAGS:
             raise ValueError(ERROR)
         protocol = _int(item["protocol"], 0, 255)
         if protocol != PROTOCOL:
@@ -195,7 +223,10 @@ def check_keys(state):
     else:
         if not keys:
             raise ValueError(ERROR)
-        covered = {entry["algorithm"] for entry in state["cds"]}
+        cds_algorithms = {entry["algorithm"] for entry in state["cds"]}
+        key_algorithms = {entry["algorithm"] for entry in keys}
+        if not key_algorithms <= cds_algorithms:
+            raise ValueError(ERROR)
     out = dict(state)
     out["keys"] = sorted(keys, key=lambda entry: (entry["algorithm"], entry["public_key"]))
     out["state"] = "keys"
@@ -230,19 +261,40 @@ def check_parent(state, policy=DEFAULT_POLICY):
             }
         )
     if state["delete"]:
+        # A delete signal settles directly: the action is "delete" and the
+        # comparison against the parent's current DS set is skipped.
         weak = False
         action = "delete"
     else:
-        cds = [(item["keytag"], item["algorithm"], item["digest_type"], item["digest"]) for item in state["cds"]]
-        published = [(item["keytag"], item["algorithm"], item["digest_type"], item["digest"]) for item in parent]
-        if policy == "strict" and not set(cds) <= set(published):
+        cds_set = {
+            (item["keytag"], item["algorithm"], item["digest_type"], item["digest"])
+            for item in state["cds"]
+        }
+        parent_set = {
+            (item["keytag"], item["algorithm"], item["digest_type"], item["digest"])
+            for item in parent
+        }
+        if policy == "strict":
+            # Strict mode: the two four-tuple sets must be exactly equal.
+            if cds_set != parent_set:
+                raise ValueError(ERROR)
+        elif not cds_set <= parent_set:
+            # Relaxed mode: every signalled tuple must exist in the
+            # parent's list; a single missing record stops the run.
             raise ValueError(ERROR)
-        if policy == "relaxed" and not set(cds) <= set(published):
-            raise ValueError(ERROR)
-        weak = False
+        # Digest type 1 is SHA-1, the weak first digest class.
+        weak = any(item["digest_type"] == 1 for item in state["cds"])
         action = "publish"
     out = dict(state)
-    out["parent_ds"] = sorted(parent, key=lambda entry: (entry["keytag"], entry["algorithm"]))
+    out["parent_ds"] = sorted(
+        parent,
+        key=lambda entry: (
+            entry["keytag"],
+            entry["algorithm"],
+            entry["digest_type"],
+            entry["digest"],
+        ),
+    )
     out["weak"] = weak
     out["action"] = action
     out["policy"] = policy
@@ -257,7 +309,7 @@ def _refuse(stage, reason):
         "state": "rejected",
         "stage": stage,
         "reason": reason,
-        "stages": list(STAGES[: STAGES.index(stage)]),
+        "stages": list(STAGES[: STAGES.index(stage) + 1]),
         "child": "",
         "action": "hold",
         "weak": False,
